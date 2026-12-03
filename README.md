@@ -44,7 +44,7 @@ main.ts                  — entry point (Node 22): copies game/ + screenshots/,
 game/index.html          — page, canvas, minimal HUD DOM
 game/src/config.js       — tuning (coins, rounds, target, bonuses, fees)
 game/src/random.js       — seeded RNG (mulberry32)
-game/src/prices.js       — the market: base prices, bag weights, price floor/ceiling
+game/data/prices.js       — the market: base prices, bag weights, price floor/ceiling
 game/data/words.js       — the hand-authored word list: 241 words, 3–8 letters, 6 tiers
 game/src/world.js        — the rules, no DOM: market, hand, buy/form/sell, the twist, rounds, streaks, receipt
 game/src/input.js        — keyboard + pointer input (commands only)

@@ -58,6 +58,7 @@ function runGame() {
   let best = readBest();
   let compare = false;
   let showHowto = false;
+  let started = false;
   let layout = null;
 
   // A handle for the headless play-test (and the parent's verify): the live
@@ -74,11 +75,17 @@ function runGame() {
   }
 
   function startGame() {
-    world.reset();
+    // The world arrives freshly reset from createWorld: the first start
+    // keeps it, so the live game is the same run the probe and the
+    // screenshots play (one seed, one run). Only a replay resets — a
+    // second reset on the first start would consume the RNG again and
+    // the live game would be a different, uncalibrated run.
+    if (started) world.reset();
+    started = true;
     compare = false;
     showHowto = false;
     screen = SCREEN_PLAY;
-    announce('Playing. Buy letters, form a word, sell it. Reach 200 coins in 10 rounds.');
+    announce('Playing. Buy letters, form a word, sell it. Reach 400 coins in 10 rounds — and earn the quota every round.');
   }
 
   function endGame() {
@@ -90,7 +97,9 @@ function runGame() {
     }
     announce(world.state.won
       ? `You win. ${world.state.coins} coins.`
-      : `Game over. ${world.state.coins} coins, short of 200.`);
+      : (world.state.marginCalled
+        ? `Margin call in round ${world.state.marginRound}. ${world.state.coins} coins banked.`
+        : `Game over. ${world.state.coins} coins, short of 400.`));
   }
 
   function afterAction(result) {

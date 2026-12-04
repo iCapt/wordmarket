@@ -9,7 +9,8 @@ import { writeFileSync, statSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WORDS } from '../game/data/words.js';
-import { bestWordFor } from '../game/src/world.js';
+import { advisorPicks, bestBuyFor, bestWordFor } from '../game/src/world.js';
+import { QUOTAS } from '../game/src/config.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(here, '..');
@@ -105,12 +106,13 @@ class CDP {
 }
 
 // Market cell centre for a letter (the renderer's grid: 13 columns, 2 rows,
-// cell 88x96, gap 8, origin 20,108).
+// cell 88x76, gap 8, origin 20,96 — v2, shorter to leave room for the
+// Order Book strip).
 function marketCentre(letter) {
   const i = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.indexOf(letter);
   const col = i % 13;
   const row = Math.floor(i / 13);
-  return { x: 20 + col * 96 + 44, y: 108 + row * 104 + 48 };
+  return { x: 20 + col * 96 + 44, y: 96 + row * 84 + 38 };
 }
 
 // Hand tile centre for an index (tiles 64x64, gap 10, centred, row y 488).
@@ -164,20 +166,36 @@ async function main() {
     const coins0 = await cdp.eval('window.__wordmarket.state.coins');
     const prices0 = await cdp.eval('window.__wordmarket.state.prices');
     check('opening hand spells a word', bestWordFor(hand0, prices0, WORDS) !== null, `hand ${hand0.join('')}`);
+    const orders0 = await cdp.eval('window.__wordmarket.state.orders');
+    check('Order Book opens with 3 live orders at ×2.00',
+      orders0.length === 3 && orders0.every((o) => o.mult === 2.0),
+      orders0.map((o) => `${o.buyer} ${o.kind} ×${o.mult}`).join(' | '));
+    const advice0 = advisorPicks(hand0, prices0, orders0, 0, 0, 1);
+    check('round-1 quota is the calibrated value', advice0.quota === QUOTAS[0], `game quota ${advice0.quota}, config QUOTAS[0] = ${QUOTAS[0]}`);
 
-    // Buy the cheapest market letter with a real mouse click.
-    const cheapest = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').sort((a, b) => prices0[a] - prices0[b])[0];
-    const centre = marketCentre(cheapest);
+    // Buy the Advisor's recommended letter with a real mouse click:
+    // the letter that unlocks the best net payout. (Buying the cheapest
+    // letter instead can leave a sale below the round-1 quota — that is
+    // the margin call, and the play-test plays to win.)
+    const buy = bestBuyFor(hand0, prices0, orders0, 0, 0, coins0);
+    check('Advisor names a buy that unlocks a better sale', buy !== null,
+      buy === null ? 'none' : `${buy.letter} unlocks ${buy.word} (net ${buy.net})`);
+    const buyLetter = buy === null ? 'A' : buy.letter;
+    const centre = marketCentre(buyLetter);
     await cdp.click(centre.x, centre.y);
     await sleep(300);
     const coins1 = await cdp.eval('window.__wordmarket.state.coins');
     const hand1 = await cdp.eval('window.__wordmarket.state.hand.slice()');
-    check('click buys the cheapest letter', coins1 === coins0 - prices0[cheapest] && hand1.length === hand0.length + 1,
-      `${cheapest} for ${prices0[cheapest]}: coins ${coins0} -> ${coins1}, hand ${hand0.length} -> ${hand1.length}`);
+    check('click buys the recommended letter', coins1 === coins0 - prices0[buyLetter] && hand1.length === hand0.length + 1,
+      `${buyLetter} for ${prices0[buyLetter]}: coins ${coins0} -> ${coins1}, hand ${hand0.length} -> ${hand1.length}`);
 
-    // Form the best word the hand can spell, by clicking its letters.
-    const best = bestWordFor(hand1, prices0, WORDS);
-    check('hand spells a word after the buy', best !== null, best === null ? 'none' : best.word);
+    // Form the Advisor's survival pick (the highest payout the hand can
+    // spell — selling the best base-value word could miss the quota and
+    // margin-call in round 1), by clicking its letters.
+    const stateAfterBuy = await cdp.eval('({ hand: window.__wordmarket.state.hand.slice(), prices: window.__wordmarket.state.prices, orders: window.__wordmarket.state.orders, streak: window.__wordmarket.state.streak, roundCost: window.__wordmarket.state.roundCost, round: window.__wordmarket.state.round })');
+    const advice = advisorPicks(stateAfterBuy.hand, stateAfterBuy.prices, stateAfterBuy.orders, stateAfterBuy.streak, stateAfterBuy.roundCost, stateAfterBuy.round);
+    const best = advice.survival;
+    check('Advisor names a survival pick', best !== null, best === null ? 'none' : `${best.word} +${best.payout} (quota ${advice.quota})`);
     if (best !== null) {
       let hand = hand1.slice();
       for (const letter of best.word) {
@@ -195,11 +213,16 @@ async function main() {
       const coins3 = await cdp.eval('window.__wordmarket.state.coins');
       const round = await cdp.eval('window.__wordmarket.state.round');
       const history = await cdp.eval('window.__wordmarket.state.history.length');
-      check('Enter sells the word', coins3 > coins2 && round === 2 && history === 1,
-        `coins ${coins2} -> ${coins3}, round ${round}, history ${history}`);
+      const marginCalled = await cdp.eval('window.__wordmarket.state.marginCalled');
+      const payout = await cdp.eval('window.__wordmarket.state.lastSale.payout');
+      check('Enter sells the word', coins3 > coins2 && round === 2 && history === 1 && !marginCalled,
+        `coins ${coins2} -> ${coins3}, round ${round}, history ${history}, payout ${payout} (quota ${advice.quota}), marginCalled=${marginCalled}`);
       const dropped = await cdp.eval('window.__wordmarket.state.lastSale.dropped.length');
       const risen = await cdp.eval('window.__wordmarket.state.lastSale.risen.length');
       check('the sale moved the market', dropped >= 1 && risen >= 1, `dropped ${dropped}, risen ${risen}`);
+      const filled = await cdp.eval('window.__wordmarket.state.lastSale.filledOrder');
+      check('the sale filled an order at ×2', filled !== null && filled.mult === 2.0,
+        filled === null ? 'no order filled' : `${filled.buyer} ${filled.kind} ×${filled.mult}`);
     }
 
     check('no console exceptions during play',

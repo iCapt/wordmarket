@@ -1,34 +1,19 @@
 // WORDMARKET — the screenshot scenes behind ?shot=cover|howto|choice|end.
 // Each one plays the real rules forward from a fresh world for a fixed
-// number of rounds, steered by a simple autopilot (buy the cheapest letter
-// when the hand spells nothing, otherwise sell the best word the hand can
-// spell), so the frame is what a real game looks like and the same seed
-// always gives the same frame. The choice scene stages one hand by hand
-// (Q U I Z C A T) so the two words the brief names are both on the table.
+// number of rounds, steered by the reference autopilot (world.js
+// autoplayRound: buy the letter that unlocks the best net payout, sell
+// the Advisor's survival pick), so the frame is what a real game looks
+// like and the same seed always gives the same frame. The choice scene
+// stages one hand by hand (Q U I Z C A T) so the two words the brief
+// names are both on the table.
 import { WORDS } from '../data/words.js';
-import { bestWordFor } from './world.js';
+import { autoplayRound, bestBuyFor, bestWordFor } from './world.js';
 import { SCREEN_OVER, SCREEN_PLAY, SCREEN_TITLE } from './render.js';
 
-const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('');
-
-// One round of autopilot: sell the best word the hand can spell, buying
-// the cheapest letter first when it spells nothing, passing when it still
-// spells nothing after buying.
+// One round of autopilot: the reference strategy (buy to unlock, sell
+// the survival pick, pass only when the hand spells nothing).
 function playRound(world) {
-  const state = world.state;
-  let best = bestWordFor(state.hand, state.prices, WORDS);
-  if (best === null) {
-    const cheapest = [...LETTERS].sort((a, b) => state.prices[a] - state.prices[b])[0];
-    world.buyLetter(cheapest);
-    best = bestWordFor(state.hand, state.prices, WORDS);
-  }
-  if (best === null) {
-    world.pass();
-  } else {
-    for (const letter of best.word) world.addLetter(state.hand.indexOf(letter));
-    world.sellWord();
-  }
-  world.endRound();
+  autoplayRound(world);
 }
 
 function playRounds(world, count) {
@@ -49,10 +34,11 @@ export function stageShot(name, world) {
     return { screen: SCREEN_TITLE, compare: false, best: 0 };
   }
   if (name === 'choice') {
-    // A hand that spells both QUIZ (dear, high value) and CAT (cheap,
-    // safe): the consequential choice the brief names.
+    // A hand that spells QUIZ (dear, high value), QUIT and CAT: the
+    // consequential choice the brief names, shown by the Advisor with
+    // the full hand — forming a word first would shrink the hand and
+    // leave the Advisor with one pick.
     world.state.hand = ['Q', 'U', 'I', 'Z', 'C', 'A', 'T'];
-    for (const letter of 'CAT') world.addLetter(world.state.hand.indexOf(letter));
     return { screen: SCREEN_PLAY, compare: true, best: 0 };
   }
   if (name === 'end') {
@@ -60,11 +46,22 @@ export function stageShot(name, world) {
     world.state.receiptData = world.receipt();
     return { screen: SCREEN_OVER, compare: false, best: world.state.receiptData.coins };
   }
-  // cover: three rounds played, then a word formed in round 4 (not yet
-  // sold), so the frame shows a round in progress with the last sale's
-  // price arrows on the market.
-  playRounds(world, 3);
-  const best = bestWordFor(world.state.hand, world.state.prices, WORDS);
+  // cover: nine rounds played, then a word formed in round 10 — the
+  // MARKET CLOSE (not yet sold), so the frame shows the climax of a real
+  // 10-round run: the highest quota, the Order Book as five HIGH VALUE
+  // orders at ×2.00, the fill streak at its +50% cap, and the last sale's
+  // price arrows on the market. When the round-10 hand spells nothing,
+  // buy the Advisor's unlock letter first, as a player would, and then
+  // form the word.
+  playRounds(world, 9);
+  let best = bestWordFor(world.state.hand, world.state.prices, WORDS);
+  if (best === null) {
+    const buy = bestBuyFor(world.state.hand, world.state.prices, world.state.orders, world.state.streak, world.state.roundCost, world.state.coins);
+    if (buy !== null) {
+      world.buyLetter(buy.letter);
+      best = bestWordFor(world.state.hand, world.state.prices, WORDS);
+    }
+  }
   if (best !== null) {
     for (const letter of best.word) world.addLetter(world.state.hand.indexOf(letter));
   }

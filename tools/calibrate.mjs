@@ -1,9 +1,9 @@
 // WORDMARKET v2 — quota calibration (brief §6, instruction §4).
-// Quotas are measured, never guessed: run the Advisor autopilot (the
+// Quotas are measured, never guessed: run the greedy autopilot (the
 // survival pick every round) over N seeds, take the median sale payout
 // per round, and set quota[r] = pct[r] × median — 70% for rounds 1–2
 // (teach), 80% for rounds 3–5, 85% for rounds 6–10. Then verify the two
-// canonical runs on the run seed: the WIN run (Advisor autopilot) must
+// canonical runs on the run seed: the WIN run (greedy autopilot) must
 // survive all 10 rounds and reach the target, and a FAIL run (a player
 // who ignores the Order Book) must hit the margin call — proving the
 // quota bites and the Order Book matters. Quotas never decrease round to
@@ -21,7 +21,7 @@ const SEEDS = 50;
 const PCT = [0.70, 0.70, 0.80, 0.80, 0.80, 0.85, 0.85, 0.85, 0.85, 0.85];
 
 // A full game with a given per-round sell strategy. `pick` receives the
-// world and returns the word to sell (or null to play the Advisor
+// world and returns the word to sell (or null to play the greedy
 // autopilot for that round). Returns { payouts, world }.
 function playGame(seed, pick) {
   const world = createWorld(createRandom(seed));
@@ -90,7 +90,7 @@ if (quotas.some((q) => !Number.isFinite(q))) {
   console.log('CALIBRATION FAILED: some rounds have no measured payout — the canonical run margin-called during measurement (quotas were not zeroed).');
   process.exit(1);
 }
-console.log('--- phase 1: sale payouts per round (Advisor autopilot, 50 seeds) ---');
+console.log('--- phase 1: sale payouts per round (greedy autopilot, 50 seeds) ---');
 perRound.forEach((ps, i) => {
   const sorted = [...ps].sort((a, b) => a - b);
   const base = Math.min(pct25(ps), canonical[i]);
@@ -103,11 +103,11 @@ console.log(`\nQUOTAS = [${quotas.join(', ')}];`);
 // --- Phase 2: apply the quotas and verify both canonical runs. ---
 quotas.forEach((q, i) => { QUOTAS[i] = q; });
 
-// WIN run: the Advisor autopilot on the run seed.
+// WIN run: the greedy autopilot on the run seed.
 {
   const { payouts, world } = playGame(RUN_SEED, null);
   const receipt = world.receipt();
-  console.log('\n--- phase 2a: canonical WIN run (Advisor autopilot, seed 20261203) ---');
+  console.log('\n--- phase 2a: canonical WIN run (greedy autopilot, seed 20261203) ---');
   receipt.history.forEach((h) => {
     console.log(`round ${h.round}: ${h.word} value ${h.value} x${h.mult.toFixed(2)} payout ${h.payout} quota ${h.quota} -> ${h.coinsAfter} coins${h.filledOrder ? ` (filled ${h.filledOrder})` : ''}`);
   });
@@ -125,7 +125,7 @@ quotas.forEach((q, i) => { QUOTAS[i] = q; });
   })();
   console.log('Order Book at round 10 (MARKET CLOSE):', bookAt10.map((o) => `${o.buyer} ${o.kind} x${o.mult.toFixed(2)}${o.roundsOld > 0 ? ` (${o.roundsOld}r old)` : ''}`).join(' | '));
   if (!receipt.won || receipt.marginCalled || receipt.roundsPlayed !== ROUNDS) {
-    console.log('WIN-RUN CHECK FAILED: the Advisor autopilot must win with these quotas.');
+    console.log('WIN-RUN CHECK FAILED: the greedy autopilot must win with these quotas.');
     process.exit(1);
   }
 }
@@ -194,23 +194,23 @@ if (failFound === null) {
 }
 
 // --- Phase 3: how often does each strategy survive? ---
-// The Advisor autopilot (max play) should complete most seeds; a player
+// The greedy autopilot (max play) should complete most seeds; a player
 // who ignores the Order Book should margin-call on most seeds — that is
 // the quota biting. (Round-slot meet-rates are meaningless here: a
 // margin call ends the run, so its round is never recorded.)
 {
-  let advisorWins = 0;
+  let greedyWins = 0;
   let baseCalls = 0;
   const baseRounds = [];
   for (let s = 0; s < SEEDS; s += 1) {
     const a = playGame(RUN_SEED + s * 7919, null);
-    if (a.world.state.won) advisorWins += 1;
+    if (a.world.state.won) greedyWins += 1;
     const b = playGame(RUN_SEED + s * 7919, failStrategies[0][1]);
     if (b.world.state.marginCalled) { baseCalls += 1; baseRounds.push(b.world.state.marginRound); }
   }
   baseRounds.sort((x, y) => x - y);
   console.log(`\n--- phase 3: survival over ${SEEDS} seeds (quotas applied) ---`);
-  console.log(`Advisor autopilot wins: ${advisorWins}/${SEEDS}`);
+  console.log(`greedy autopilot wins: ${greedyWins}/${SEEDS}`);
   console.log(`base-value player margin-calls: ${baseCalls}/${SEEDS} (median round ${baseRounds.length === 0 ? '—' : median(baseRounds)})`);
 }
 console.log('\nCALIBRATION OK — paste the QUOTAS line into game/src/config.js and re-run tools/probe.mjs.');

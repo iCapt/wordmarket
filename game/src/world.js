@@ -4,20 +4,20 @@
 // command on a serializable state object, so the probe, the autopilot and
 // the renderer all run the same rules. Nothing here touches the DOM.
 //
-// v2 adds the Order Book (live buyer orders: fill one and the sale pays
-// ×2, an unfilled order pays 5% less each round), per-round quotas (a
-// round's sale must earn the quota or the Exchange calls the margin and
-// the run ends), the Advisor (the three best words the hand can spell,
-// with the SURVIVAL PICK and the MARKET FIX named), the fill streak
-// (consecutive fills pay +10% a level, max +50%), and the price ledger
-// (every round's prices, for the chart). The quota numbers live in
-// config.js and are calibrated, never guessed — see tools/calibrate.mjs.
+// v3 adds the sale ticket's data (per-letter prices before the sale +
+// the best sale the rack could have made), the bought-a-crashed-letter
+// flag and the six feats (featsFor), all behind the config.js flag
+// SHOW_TICKET. v3.6 removes the Advisor entirely (no picks, no tags,
+// no reveal fee, no COMPARE): the player decides alone — the greedy
+// pick below is the reference strategy the autopilot plays, never a
+// player-facing recommendation. The quota numbers live in config.js
+// and are calibrated, never guessed — see tools/calibrate.mjs.
 import {
-  BUYER_NAMES, FILL_BONUS_CAP, FILL_BONUS_PER_LEVEL, HAND_SIZE,
-  HIGH_VALUE_MIN, LENGTH_BONUS, MAX_BUYS_PER_ROUND, ORDER_BOOK_GROWTH,
+  BUYER_NAMES, FEAT_DEFS, FILL_BONUS_CAP, FILL_BONUS_PER_LEVEL, HAND_SIZE,
+  HIGH_VALUE_MIN, LENGTH_BONUS, MAX_BUYS_PER_ROUND, MEDAL_DEFS, MODES, ORDER_BOOK_GROWTH,
   ORDER_BOOK_MAX, ORDER_BOOK_START, ORDER_DECAY, ORDER_KINDS,
-  ORDER_MULT_MIN, ORDER_MULT_START, QUOTAS, REFRESH_FEE, ROUNDS,
-  START_COINS, STREAK_BONUS, TARGET_COINS,
+  ORDER_MULT_MIN, ORDER_MULT_START, PATENT_INCOME, PATENT_MAX, QUOTAS, REFRESH_FEE,
+  SHOW_TICKET, START_COINS, STREAK_BONUS,
 } from './config.js';
 import { BAG_WEIGHTS, BASE_PRICES, LETTERS, PRICE_MAX, PRICE_MIN, SELL_DROP, UNUSED_RISE } from '../data/prices.js';
 import { MAX_WORD, MIN_WORD, WORDS, WORD_SET } from '../data/words.js';
@@ -118,7 +118,7 @@ export function payoutFor(word, prices, orders, streak, roundCost, fillStreak = 
 // How much inflated price a sale would crash: the sum, over the word's
 // distinct letters, of (current price − base price) where the letter sits
 // above its base. Selling dear letters floods them and makes them cheap
-// to buy next round — that is the MARKET FIX.
+// to buy next round — that is how a sale deflates inflated prices.
 export function deflationFor(word, prices) {
   let total = 0;
   for (const letter of new Set(word)) {
@@ -127,20 +127,25 @@ export function deflationFor(word, prices) {
   return total;
 }
 
-// The Advisor: the three best words the hand can spell, by payout, each
-// with the order it fills, whether it meets this round's quota, and how
-// much inflated price it would crash. `survival` is the highest payout
-// (the pick that keeps the run alive); `marketFix` is the highest
-// deflation among the picks that meet the quota (or overall, when none
-// does) — a different word from `survival` whenever one exists.
-export function advisorPicks(hand, prices, orders, streak, roundCost, round, fillStreak = 0) {
-  const quota = QUOTAS[round - 1] || 0;
-  const candidates = [];
+// The greedy pick: the single best word the hand can spell, by payout —
+// the direct greedy strategy, with no Advisor around it. The reference
+// autopilot and the buy logic play through this one function, so the
+// probe, the calibration and the screenshot scenes agree on what a good
+// game looks like. It returns the same candidate the old Advisor called
+// its survival pick (same enumeration, same sort), so the canonical
+// numbers change only by the removed reveal fee; the only difference
+// is that no player-facing Advisor exists anymore. `quotas` is the
+// game's own quota table (state.quotas): the standard table by
+// default, so direct callers (probe, play-test, choice scene) keep
+// working without passing one.
+export function greedyPick(hand, prices, orders, streak, roundCost, round, fillStreak = 0, quotas = QUOTAS) {
+  const quota = quotas[round - 1] || 0;
+  let best = null;
   for (const word of WORDS) {
     if (word.length < MIN_WORD || word.length > MAX_WORD) continue;
     if (!canSpell(word, hand)) continue;
     const p = payoutFor(word, prices, orders, streak, roundCost, fillStreak);
-    candidates.push({
+    const candidate = {
       word,
       value: p.value,
       mult: p.mult,
@@ -151,20 +156,151 @@ export function advisorPicks(hand, prices, orders, streak, roundCost, round, fil
       payout: p.payout,
       meetsQuota: p.payout >= quota,
       deflation: deflationFor(word, prices),
-    });
-  }
-  candidates.sort((a, b) => b.payout - a.payout || a.word.localeCompare(b.word));
-  const picks = candidates.slice(0, 3);
-  const survival = picks.length === 0 ? null : picks[0];
-  let marketFix = null;
-  if (picks.length > 0) {
-    const meeting = picks.filter((c) => c.meetsQuota && c !== survival);
-    const pool = meeting.length > 0 ? meeting : picks.filter((c) => c !== survival);
-    if (pool.length > 0) {
-      marketFix = pool.reduce((best, c) => (c.deflation > best.deflation ? c : best), pool[0]);
+    };
+    if (best === null || candidate.payout > best.payout
+      || (candidate.payout === best.payout && candidate.word.localeCompare(best.word) < 0)) {
+      best = candidate;
     }
   }
-  return { picks, survival, marketFix, quota };
+  return best;
+}
+
+// v3 (P8): the twelve feats — the replay mechanism. `data` is a state
+// or a receipt (both carry history, bestStreak, won, marginCalled,
+// boughtCrashed, patents, patentIncome and rounds). SURVIVED means the
+// run finished won without ever being margin-called; a margin call ends
+// a run, so it cannot be survived in the other sense. CLEAN_SHEET is
+// mode-aware: every round of THIS game met its quota (10 rounds in
+// standard, 5 in Blitz). Returns [{ id, label, earned }] in display
+// order. The table (ids + labels) lives in config.js (FEAT_DEFS); the
+// conditions live here, so a feat is only listed when its condition
+// actually fires in-engine.
+const FEAT_CHECKS = {
+  SALE_200: (d) => d.history.some((h) => h.payout >= 200),
+  STREAK_5: (d) => d.bestStreak >= 5,
+  FILLS_3: (d) => d.history.filter((h) => h.filledOrder !== null).length >= 3,
+  SURVIVED_CALL: (d) => d.won === true && d.marginCalled !== true,
+  WORD_7: (d) => d.history.some((h) => h.word.length >= 7),
+  BOUGHT_CRASHED: (d) => d.boughtCrashed === true,
+  WORD_8: (d) => d.history.some((h) => h.word.length >= 8),
+  FILLS_10: (d) => d.history.filter((h) => h.filledOrder !== null).length >= 10,
+  PATENT_3: (d) => (d.patents === undefined ? 0 : d.patents.length) >= 3,
+  PATENT_20: (d) => (d.patentIncome || 0) >= 20,
+  CLEAN_SHEET: (d) => d.history.length >= (d.rounds || 10) && d.history.every((h) => h.payout >= h.quota),
+  DOUBLE_QUOTA: (d) => d.history.some((h) => h.payout >= 2 * h.quota),
+  // v3.5 (Phase A, C5: 12 → 24) — each a distinct axis; every check
+  // reads a field the receipt actually carries (see receipt(): the
+  // history rows carry deflation + filledKind; the receipt carries
+  // passes, maxBuysInRound, maxBuyPrice, kindsFilled, patentedRound1
+  // and mode). A missing field reads as "not earned", never throws.
+  FILL_STREAK_5: (d) => (d.bestFillStreak || 0) >= 5,
+  CRASH_10: (d) => d.history.some((h) => (h.deflation || 0) >= 10),
+  BUY_MAX: (d) => (d.maxBuysInRound || 0) >= 3,
+  NO_PASS: (d) => d.won === true && (d.passes || 0) === 0,
+  BLITZ_WIN: (d) => d.won === true && d.mode === 'blitz',
+  KINDS_4: (d) => (d.kindsFilled || []).length >= 4,
+  PATENT_R1: (d) => d.patentedRound1 === true,
+  BIG_BUY: (d) => (d.maxBuyPrice || 0) >= 10,
+  DOUBLE_WORD: (d) => d.history.some((h) => new Set(h.word).size < h.word.length),
+  VOWEL_WORD: (d) => d.history.some((h) => 'AEIOU'.includes(h.word[0])),
+  SALE_150: (d) => d.history.some((h) => h.payout >= 150),
+  HIGH_FILL: (d) => d.history.some((h) => h.filledKind === 'HIGH_VALUE'),
+};
+export const FEATS = FEAT_DEFS.map((def) => ({ id: def.id, label: def.label, check: FEAT_CHECKS[def.id] }));
+export function featsFor(data) {
+  return FEATS.map((f) => ({ id: f.id, label: f.label, earned: f.check(data) }));
+}
+
+// v3.4 (Phase B, C5): the six medals — the milestone set, distinct from
+// the replay feats: the big career moments (a 1,000-coin game, the full
+// patent book, streak records). Same split as the feats: the table
+// (MEDAL_DEFS, config.js) is the display contract, the conditions live
+// here, the probe (P22) covers every row. Medals are earned per game;
+// the career panel unions them across the session's games.
+const MEDAL_CHECKS = {
+  GOLD_1000: (d) => d.won === true && (d.coins || 0) >= 1000,
+  PATENT_MASTER: (d) => (d.patents === undefined ? 0 : d.patents.length) >= 3,
+  STREAK_10: (d) => d.bestStreak >= 10,
+  FILL_10: (d) => d.history.filter((h) => h.filledOrder !== null).length >= 10,
+  BIG_SALE_200: (d) => d.history.some((h) => h.payout >= 200),
+  SURVIVOR: (d) => d.won === true && d.marginCalled !== true,
+  // v3.5 (Phase A, C5: 6 → 12) — milestones on distinct axes; SALE_250
+  // and PLATINUM_1500 are aspirational (the autopilot's best sale over
+  // 50 seeds is 264 and its best final is 1,279, so both are earned
+  // rarely and honestly, never by padding).
+  PLATINUM_1500: (d) => d.won === true && (d.coins || 0) >= 1500,
+  BLITZ_CHAMPION: (d) => d.won === true && d.mode === 'blitz',
+  STREAK_8: (d) => d.bestStreak >= 8,
+  CRASH_KING: (d) => d.history.some((h) => (h.deflation || 0) >= 15),
+  KIND_COLLECTOR: (d) => (d.kindsFilled || []).length >= 6,
+  SALE_250: (d) => d.history.some((h) => h.payout >= 250),
+};
+export const MEDALS = MEDAL_DEFS.map((def) => ({ id: def.id, label: def.label, check: MEDAL_CHECKS[def.id] }));
+export function medalsFor(data) {
+  return MEDALS.map((m) => ({ id: m.id, label: m.label, earned: m.check(data) }));
+}
+
+// v3.4 (Phase B, C5): the career totals of a session — the games played
+// in THIS session only (the staged session, or the live visit's games),
+// never invented cross-session history. `games` is an array of receipts
+// (or states — both carry the fields the feats/medals read). Totals are
+// sums for coins/patent income, maxima for the bests, unions for feats
+// and medals (a feat/medal counts when ANY game in the session earned
+// it). Pure and deterministic, so the probe (P25) recomputes it from
+// the same receipts and checks the arithmetic.
+export function careerTotals(games) {
+  const receipts = games.filter((g) => g !== null && g !== undefined);
+  let totalCoins = 0;
+  let wins = 0;
+  let totalPatentIncome = 0;
+  let bestSale = null;
+  let bestWord = '';
+  let bestValue = 0;
+  let bestStreak = 0;
+  let bestFillStreak = 0;
+  let bestScore = 0;
+  // v3.5 (Phase A): per-mode progress for the select screen — the
+  // career's games split by the mode each was played in. A receipt
+  // without a mode reads as standard (the pre-v3.5 receipts all are).
+  const byMode = {};
+  for (const modeId of ['standard', 'blitz']) {
+    byMode[modeId] = { games: 0, coins: 0, wins: 0, best: 0 };
+  }
+  for (const r of receipts) {
+    totalCoins += r.coins || 0;
+    if (r.won === true) wins += 1;
+    totalPatentIncome += r.patentIncome || 0;
+    if (r.bestSale !== null && r.bestSale !== undefined
+      && (bestSale === null || r.bestSale.payout > bestSale.payout)) bestSale = { ...r.bestSale };
+    if ((r.bestValue || 0) > bestValue) { bestValue = r.bestValue; bestWord = r.bestWord || ''; }
+    bestStreak = Math.max(bestStreak, r.bestStreak || 0);
+    bestFillStreak = Math.max(bestFillStreak, r.bestFillStreak || 0);
+    bestScore = Math.max(bestScore, r.coins || 0);
+    const slot = byMode[r.mode] || byMode.standard;
+    slot.games += 1;
+    slot.coins += r.coins || 0;
+    if (r.won === true) slot.wins += 1;
+    slot.best = Math.max(slot.best, r.coins || 0);
+  }
+  const feats = FEATS.map((f) => ({ id: f.id, label: f.label, earned: receipts.some((r) => f.check(r)) }));
+  const medals = MEDALS.map((m) => ({ id: m.id, label: m.label, earned: receipts.some((r) => m.check(r)) }));
+  return {
+    games: receipts.length,
+    totalCoins,
+    wins,
+    totalPatentIncome,
+    bestSale,
+    bestWord,
+    bestValue,
+    bestStreak,
+    bestFillStreak,
+    bestScore,
+    byMode,
+    feats,
+    medals,
+    featsEarned: feats.filter((f) => f.earned).length,
+    medalsEarned: medals.filter((m) => m.earned).length,
+  };
 }
 
 // The best single letter to buy: the letter whose purchase unlocks the
@@ -174,9 +310,9 @@ export function advisorPicks(hand, prices, orders, streak, roundCost, round, fil
 // short is found on the second buy. Returns null when no buy beats
 // selling the best word the hand already spells (or when the hand
 // spells nothing and no single affordable buy unlocks a word).
-export function bestBuyFor(hand, prices, orders, streak, roundCost, coins, fillStreak = 0) {
-  const now = advisorPicks(hand, prices, orders, streak, roundCost, 1, fillStreak);
-  const bestNow = now.survival === null ? 0 : now.survival.payout;
+export function bestBuyFor(hand, prices, orders, streak, roundCost, coins, fillStreak = 0, quotas = QUOTAS) {
+  const now = greedyPick(hand, prices, orders, streak, roundCost, 1, fillStreak, quotas);
+  const bestNow = now === null ? 0 : now.payout;
   const have = letterCounts(hand);
   let best = null;
   for (const word of WORDS) {
@@ -201,45 +337,100 @@ export function bestBuyFor(hand, prices, orders, streak, roundCost, coins, fillS
   return best;
 }
 
-// The reference autopilot: the Advisor's strategy as a player. Buy the
+// v3.3 (B3): the patent candidate for a state — the cheapest letter
+// of the last sold word that is not already patented, with its current
+// price. Module-level so the renderer (button label), the autopilot
+// and the probe all use the same selection. Returns null when there
+// is no last sale yet.
+export function patentCandidateFor(state) {
+  if (state.lastSale === null) return null;
+  const held = new Set(state.patents.map((p) => p.letter));
+  let best = null;
+  for (const letter of new Set(state.lastSale.word)) {
+    if (held.has(letter)) continue;
+    const price = state.prices[letter];
+    if (price === undefined) continue;
+    if (best === null || price < best.price) best = { letter, price };
+  }
+  return best;
+}
+
+// v3.3 (B3): the patent window — when a patent can be bought. The
+// sale itself opens it (soldThisRound, before endRound — the path the
+// autopilot and the probe use), and it stays open into the NEXT round
+// until the player's first buy there (buysThisRound === 0): the live
+// game auto-advances the round the moment a sale lands (main.js
+// afterAction), so a human player patents in the round after the sale,
+// before buying. A buy closes the window; the next sale reopens it
+// for the new word's letters. Exported so the renderer (button state)
+// and the world action use the same window.
+export function canPatentNow(state) {
+  if (state.over) return false;
+  if (state.soldThisRound) return true;
+  return state.lastSale !== null && state.lastSale.round === state.round - 1 && state.buysThisRound === 0;
+}
+
+// The reference autopilot: the greedy strategy as a player. Buy the
 // letter that unlocks the best net payout while one beats selling now
 // (at most 3 buys); when the hand spells nothing and no buy unlocks a
-// word, buy the cheapest letter and try again; sell the survival pick,
+// word, buy the cheapest letter and try again; sell the greedy pick,
 // or pass when the hand still spells nothing. The probe, the
 // calibration and the screenshot scenes all play through this one
 // function, so they agree on what a good game looks like. It is a
 // strategy, not a player action: nothing in the game calls it.
 export function autoplayRound(world) {
   const state = world.state;
+  // v3.6: no Advisor, no reveal fee — the autopilot plays the greedy
+  // strategy directly, paying only buys and patents like any player.
   let buys = 0;
   while (buys < MAX_BUYS_PER_ROUND) {
-    const buy = bestBuyFor(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.coins, state.fillStreak);
+    const buy = bestBuyFor(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.coins, state.fillStreak, state.quotas);
     if (buy !== null) {
       if (!world.buyLetter(buy.letter).ok) break;
       buys += 1;
       continue;
     }
-    const advice = advisorPicks(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.round, state.fillStreak);
-    if (advice.survival !== null) break;
+    const best = greedyPick(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.round, state.fillStreak, state.quotas);
+    if (best !== null) break;
     const cheapest = [...LETTERS].sort((a, b) => state.prices[a] - state.prices[b])[0];
     if (!world.buyLetter(cheapest).ok) break;
     buys += 1;
   }
-  const advice = advisorPicks(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.round, state.fillStreak);
-  if (advice.survival === null) {
+  const best = greedyPick(state.hand, state.prices, state.orders, state.streak, state.roundCost, state.round, state.fillStreak, state.quotas);
+  if (best === null) {
     const result = world.pass();
     world.endRound();
     return { sold: false, passed: result.ok, payout: 0, word: null };
   }
-  for (const letter of advice.survival.word) world.addLetter(state.hand.indexOf(letter));
+  for (const letter of best.word) world.addLetter(state.hand.indexOf(letter));
   const sold = world.sellWord();
   const payout = sold.ok ? sold.payout : 0;
+  // v3.3 (B3): the autopilot prices patents the same way a player
+  // does — it evaluates and pays the cost itself, so the win-rate
+  // probe measures the real game. Rule: patent the cheapest
+  // unpatented letter of the word just sold, when it is cheap (price
+  // ≤ 3 — it pays back in ≤ 3 rising rounds) and at least two sales
+  // remain to earn it back (round ≤ 8). Max 3 held (world enforces).
+  if (sold.ok) {
+    const candidate = world.patentCandidate();
+    if (candidate !== null && candidate.price <= 3 && state.round <= 8) world.patentLetter(candidate.letter);
+  }
   world.endRound();
-  return { sold: sold.ok, passed: false, payout, word: advice.survival.word };
+  return { sold: sold.ok, passed: false, payout, word: best.word };
 }
 
-export function createWorld(random) {
+export function createWorld(random, modeId = 'standard') {
+  // v3.4 (Phase B): the mode is fixed when the world is created and
+  // kept for the whole game. The state carries the mode's own numbers
+  // (rounds / target / quotas) so every rule below reads the game's own
+  // table — the standard constants are only the defaults. An unknown
+  // mode id falls back to standard, never to a half-built game.
+  const mode = MODES[modeId] || MODES.standard;
   const state = {
+    mode: mode.id,
+    rounds: mode.rounds,
+    target: mode.target,
+    quotas: [...mode.quotas],
     coins: START_COINS,
     round: 1,
     roundsPlayed: 0,
@@ -268,6 +459,23 @@ export function createWorld(random) {
     marginCalled: false,
     marginRound: 0,
     roundEarned: 0,
+    // v3: the BOUGHT A CRASHED LETTER feat (bought a letter below base price?).
+    boughtCrashed: false,
+    // v3.3 (B3): letter patents — { letter, cost } each, max PATENT_MAX.
+    // patentSpent / patentIncome are run totals (coins out / coins in).
+    patents: [],
+    patentSpent: 0,
+    patentIncome: 0,
+    // v3.5 (Phase A, C5: 12 → 24 feats): the tracking the new feat
+    // conditions read — passes taken, the most buys in any one round,
+    // the dearest single letter bought, the order kinds ever filled,
+    // and whether a patent was bought in round 1. All ride the receipt
+    // so featsFor works on receipts exactly as on live state.
+    passes: 0,
+    maxBuysInRound: 0,
+    maxBuyPrice: 0,
+    kindsFilled: [],
+    patentedRound1: false,
   };
 
   function drawLetter() {
@@ -325,6 +533,14 @@ export function createWorld(random) {
   }
 
   function reset() {
+    state.mode = mode.id;
+    state.rounds = mode.rounds;
+    state.target = mode.target;
+    // A fresh copy of the mode's quota table, taken at reset time: the
+    // probe stages the config tables (to 0, or to a huge quota) BEFORE
+    // creating a world, so the staged values land here — and the live
+    // game, which never stages, always gets the real table.
+    state.quotas = [...mode.quotas];
     state.coins = START_COINS;
     state.round = 1;
     state.roundsPlayed = 0;
@@ -340,7 +556,7 @@ export function createWorld(random) {
     state.bestValue = 0;
     state.history = [];
     state.lastSale = null;
-    state.feedback = 'Buy letters, form a word, sell it. Reach 400 coins in 10 rounds — and earn the quota every round.';
+    state.feedback = `Buy letters, form a word, sell it. Reach ${state.target} coins in ${state.rounds} rounds — and earn the quota every round.`;
     state.over = false;
     state.won = false;
     state.buysThisRound = 0;
@@ -352,6 +568,15 @@ export function createWorld(random) {
     state.marginCalled = false;
     state.marginRound = 0;
     state.roundEarned = 0;
+    state.boughtCrashed = false;
+    state.patents = [];
+    state.patentSpent = 0;
+    state.patentIncome = 0;
+    state.passes = 0;
+    state.maxBuysInRound = 0;
+    state.maxBuyPrice = 0;
+    state.kindsFilled = [];
+    state.patentedRound1 = false;
     refillHand();
     // The opening hand must always spell at least one word: a dead first
     // hand would force a buy or a pass before the player has played. When
@@ -376,10 +601,46 @@ export function createWorld(random) {
     if (state.coins < price) return { ok: false, reason: `Not enough coins: ${letter} costs ${price}.` };
     state.coins -= price;
     state.roundCost += price;
+    // v3 feat: buying below the letter's base price is buying a crashed
+    // letter — the market sold it cheap after an earlier flood.
+    if (price < (BASE_PRICES[letter] ?? 0)) state.boughtCrashed = true;
+    // v3.5: the dearest single letter bought (BIG_BUY).
+    if (price > state.maxBuyPrice) state.maxBuyPrice = price;
     state.hand.push(letter);
     state.buysThisRound += 1;
     state.feedback = `Bought ${letter} for ${price} coins.`;
     return { ok: true };
+  }
+
+  // v3.3 (B3): the patent candidate — see patentCandidateFor above.
+  function patentCandidate() {
+    return patentCandidateFor(state);
+  }
+
+  // v3.3 (B3): patent a letter after selling a word. The price is the
+  // letter's CURRENT price, paid once from coins. Only in the round a
+  // word was sold (soldThisRound, before endRound) — the patent rides
+  // on the sale that just happened. Max PATENT_MAX held; a letter can
+  // be patented once. The cost is tracked separately from the round's
+  // buy+fee cost (the sale already happened, so it cannot change the
+  // sale's profit); the receipt carries patentSpent / patentIncome so
+  // the ledger closes: final = 50 + payouts + patentIncome − costs −
+  // patentSpent. Income is credited in sellWord / pass, when a price
+  // move actually raises a patented letter.
+  function patentLetter(letter) {
+    if (!canPatentNow(state)) return { ok: false, reason: 'Patent after selling a word — sell first, then patent before buying.' };
+    if (state.patents.length >= PATENT_MAX) return { ok: false, reason: `Max ${PATENT_MAX} patents held.` };
+    if (state.patents.some((p) => p.letter === letter)) return { ok: false, reason: `${letter} is already patented.` };
+    const price = state.prices[letter];
+    if (price === undefined) return { ok: false, reason: `${letter} is not on the market.` };
+    if (state.coins < price) return { ok: false, reason: `Not enough coins: patenting ${letter} costs ${price}.` };
+    state.coins -= price;
+    state.patentSpent += price;
+    state.patents.push({ letter, cost: price });
+    // v3.5: a patent bought while the round is still 1 (PATENT_R1).
+    if (state.round === 1) state.patentedRound1 = true;
+    state.feedback = `Patented ${letter} for ${price} coins — +${PATENT_INCOME} coin each round its price rises.`;
+    return { ok: true, letter, cost: price };
   }
 
   // Move a hand letter into the word being formed (index into the hand).
@@ -414,7 +675,7 @@ export function createWorld(random) {
   // must reach the quota, or the Exchange calls the margin and the run
   // ends here. Returns true when the margin is called.
   function checkMargin(earned) {
-    const quota = QUOTAS[state.round - 1] || 0;
+    const quota = state.quotas[state.round - 1] || 0;
     if (earned >= quota) return false;
     state.over = true;
     state.won = false;
@@ -443,6 +704,18 @@ export function createWorld(random) {
     const { value, order, mult, bonus, fillBonus, fillRate, fillLevel, payout } = payoutFor(word, state.prices, state.orders, state.streak, state.roundCost, state.fillStreak);
     const earned = payout;
     const profit = earned - state.roundCost;
+    // v3 (P1 ticket data): capture the per-letter prices BEFORE the
+    // sale moves them, and the best sale the rack could have made —
+    // the rack is the hand PLUS the formed word (the formed letters
+    // already left the hand). bestPct is the sale's share of the best
+    // possible sale: the ticket's dominant line ("YOU TOOK 100% OF
+    // IT"). Both are computed before any mutation below.
+    const pricesBefore = { ...state.prices };
+    const rack = [...state.hand, ...state.formed];
+    const best = greedyPick(rack, state.prices, state.orders, state.streak, state.roundCost, state.round, state.fillStreak, state.quotas);
+    const bestPayout = best === null ? payout : best.payout;
+    const bestWord = best === null ? word : best.word;
+    const bestPct = bestPayout > 0 ? Math.round((payout / bestPayout) * 100) : 100;
     state.coins += earned;
     state.roundEarned = earned;
     if (profit > 0) {
@@ -470,25 +743,59 @@ export function createWorld(random) {
       state.prices[letter] = Math.min(PRICE_MAX, before + UNUSED_RISE);
       if (state.prices[letter] > before) risen.push(letter);
     }
+    // v3.3 (B3): patent income — every patented letter this sale did
+    // NOT use rose by UNUSED_RISE (unless capped at PRICE_MAX), so it
+    // pays PATENT_INCOME. A patented letter that was sold fell instead
+    // and pays nothing this round. The income lands in coins now, so
+    // the receipt's coinsAfter already includes it.
+    let patentIncome = 0;
+    for (const patent of state.patents) {
+      if (word.includes(patent.letter)) continue;
+      if ((state.prices[patent.letter] ?? 0) > (pricesBefore[patent.letter] ?? 0)) patentIncome += PATENT_INCOME;
+    }
+    state.coins += patentIncome;
+    state.patentIncome += patentIncome;
     state.wordsSold += 1;
     if (value > state.bestValue) {
       state.bestValue = value;
       state.bestWord = word;
     }
-    const quota = QUOTAS[state.round - 1] || 0;
+    const quota = state.quotas[state.round - 1] || 0;
     const filledOrder = order === null ? null : { buyer: order.buyer, kind: order.kind, mult: order.mult };
     if (order !== null) state.orders = state.orders.filter((o) => o.id !== order.id);
+    // v3.5: the kinds ever filled (KINDS_4 / KIND_COLLECTOR) and the
+    // sale's crash — how much inflated price this word flooded
+    // (CRASH_10 / CRASH_KING). Both ride the history row so the receipt
+    // carries them and featsFor works on receipts exactly as on state.
+    if (order !== null && !state.kindsFilled.includes(order.kind)) state.kindsFilled.push(order.kind);
+    const saleDeflation = deflationFor(word, pricesBefore);
     state.history.push({
       round: state.round, word, value, mult, payout, bonus, fillBonus, fillRate,
       fillStreak: state.fillStreak, cost: state.roundCost,
       profit: earned - state.roundCost, quota, coinsAfter: state.coins,
       filledOrder: filledOrder === null ? null : filledOrder.buyer,
+      filledKind: filledOrder === null ? null : filledOrder.kind,
+      deflation: saleDeflation,
+      patentIncome,
     });
-    state.lastSale = { word, value, payout, mult, bonus, fillBonus, fillRate, fillStreak: state.fillStreak, filledOrder, dropped, risen, quota };
-    const orderText = filledOrder === null
-      ? 'no order filled'
-      : `×${filledOrder.mult.toFixed(2)} ${filledOrder.buyer} order`;
-    state.feedback = `Sold ${word} for ${earned} coins (${orderText}${bonus > 0 ? `, +${bonus} streak` : ''}${fillBonus > 0 ? `, +${fillBonus} fill` : ''}). ${dropped.join('')} cheaper now; the rest pricier.`;
+    state.lastSale = {
+      word, value, payout, mult, bonus, fillBonus, fillRate, fillStreak: state.fillStreak,
+      filledOrder, dropped, risen, quota,
+      // v3 (P1): per-letter prices before → after the sale, the best
+      // sale the rack could have made, its share, and the profit.
+      priceMoves: [...new Set(word)].map((letter) => ({
+        letter, before: pricesBefore[letter], after: state.prices[letter],
+      })),
+      bestWord, bestPayout, bestPct, profit,
+      coinsAfter: state.coins, round: state.round, patentIncome,
+    };
+    // v3 (P1): the ticket above now carries the sale's arithmetic, so
+    // the feedback line stays short and does not duplicate it. In the
+    // minus-P1 ablation variant (SHOW_TICKET off) there is no ticket
+    // to point at, so the feedback stays a plain sale line instead.
+    state.feedback = SHOW_TICKET
+      ? `Sold ${word} for ${earned} coins — ticket above.`
+      : `Sold ${word} for ${earned} coins.`;
     state.formed = [];
     state.soldThisRound = true;
     recordPrices();
@@ -510,12 +817,23 @@ export function createWorld(random) {
     if (state.coins < REFRESH_FEE) return { ok: false, reason: `Passing costs ${REFRESH_FEE} coins.` };
     state.coins -= REFRESH_FEE;
     state.roundCost += REFRESH_FEE;
+    state.passes += 1;
     state.hand = [];
     state.formed = [];
+    const pricesBeforePass = { ...state.prices };
     for (const letter of LETTERS) {
       const drift = random() < 0.5 ? -1 : 1;
       state.prices[letter] = Math.min(PRICE_MAX, Math.max(PRICE_MIN, state.prices[letter] + drift));
     }
+    // v3.3 (B3): a pass drifts prices too, so a patented letter whose
+    // price rose pays its +1 here as well (the run then margin-calls,
+    // but the coins are banked).
+    let passPatentIncome = 0;
+    for (const patent of state.patents) {
+      if ((state.prices[patent.letter] ?? 0) > (pricesBeforePass[patent.letter] ?? 0)) passPatentIncome += PATENT_INCOME;
+    }
+    state.coins += passPatentIncome;
+    state.patentIncome += passPatentIncome;
     state.streak = 0;
     state.fillStreak = 0;
     state.roundEarned = 0;
@@ -525,7 +843,7 @@ export function createWorld(random) {
     refillHand();
     const margin = checkMargin(0);
     if (margin) {
-      state.feedback = `MARGIN CALL — passed round ${state.round} and earned 0, below the quota of ${QUOTAS[state.round - 1]}. The Exchange closes your run.`;
+      state.feedback = `MARGIN CALL — passed round ${state.round} and earned 0, below the quota of ${state.quotas[state.round - 1]}. The Exchange closes your run.`;
       return { ok: true, events: EVENT_OVER };
     }
     return { ok: true };
@@ -537,25 +855,30 @@ export function createWorld(random) {
   function endRound() {
     if (state.over) return { events: EVENT_OVER };
     if (!state.soldThisRound) return { events: 0 };
+    // v3.5: the most buys in any one round (BUY_MAX) — read before the
+    // round's buy count resets below.
+    if (state.buysThisRound > state.maxBuysInRound) state.maxBuysInRound = state.buysThisRound;
     state.buysThisRound = 0;
     state.roundCost = 0;
     state.soldThisRound = false;
     state.roundEarned = 0;
     state.roundsPlayed += 1;
-    if (state.round >= ROUNDS) {
+    if (state.round >= state.rounds) {
       state.over = true;
-      state.won = state.coins >= TARGET_COINS;
+      state.won = state.coins >= state.target;
       state.feedback = state.won
         ? `Target reached — ${state.coins} coins! You win.`
-        : `${state.coins} coins — short of the ${TARGET_COINS} target.`;
+        : `${state.coins} coins — short of the ${state.target} target.`;
       return { events: EVENT_OVER };
     }
     state.round += 1;
-    if (state.round === ROUNDS) {
+    if (state.round === state.rounds) {
       // MARKET CLOSE — the final arc: the old book closes and the final
       // book is dealt fresh as all HIGH VALUE orders at ×2.00, five
       // distinct buyers. The round-10 quota is the highest of the run
-      // (see tools/calibrate.mjs: quotas never decrease).
+      // (see tools/calibrate.mjs: quotas never decrease). In Blitz the
+      // same rule fires at round 5 — the finale is the finale in
+      // either mode.
       state.orders = [];
       state.orders = dealOrders(ORDER_BOOK_MAX, 'HIGH_VALUE');
     } else {
@@ -570,14 +893,38 @@ export function createWorld(random) {
   }
 
   function receipt() {
+    // v3 (P8): the best sale is the highest PAYOUT (not the highest
+    // base value — bestWord already covers that), and boughtCrashed
+    // rides along so featsFor works on the receipt too.
+    let bestSale = null;
+    for (const h of state.history) {
+      if (bestSale === null || h.payout > bestSale.payout) bestSale = { word: h.word, payout: h.payout };
+    }
     return {
+      mode: state.mode,
       coins: state.coins,
-      target: TARGET_COINS,
+      target: state.target,
       roundsPlayed: state.roundsPlayed,
-      rounds: ROUNDS,
+      rounds: state.rounds,
       wordsSold: state.wordsSold,
       bestWord: state.bestWord,
       bestValue: state.bestValue,
+      bestSale,
+      boughtCrashed: state.boughtCrashed,
+      // v3.3 (B3): the patent book — held patents, total spent, total
+      // income. The ledger closes on: final = 50 + Σpayout +
+      // patentIncome − Σcost − patentSpent.
+      patents: state.patents.map((p) => ({ ...p })),
+      patentSpent: state.patentSpent,
+      patentIncome: state.patentIncome,
+      // v3.5 (Phase A, C5): the feat tracking — passes taken, most buys
+      // in a round, dearest letter bought, order kinds filled, patent
+      // in round 1. featsFor/medalsFor read these from the receipt.
+      passes: state.passes,
+      maxBuysInRound: state.maxBuysInRound,
+      maxBuyPrice: state.maxBuyPrice,
+      kindsFilled: [...state.kindsFilled],
+      patentedRound1: state.patentedRound1,
       bestStreak: state.bestStreak,
       bestFillStreak: state.bestFillStreak,
       fillStreak: state.fillStreak,
@@ -587,7 +934,7 @@ export function createWorld(random) {
       over: state.over,
       marginCalled: state.marginCalled,
       marginRound: state.marginRound,
-      quotas: [...QUOTAS],
+      quotas: [...state.quotas],
       priceHistory: state.priceHistory.map((p) => ({ round: p.round, prices: { ...p.prices } })),
     };
   }
@@ -605,5 +952,6 @@ export function createWorld(random) {
   return {
     state, reset, buyLetter, addLetter, removeLetter, validateFormed,
     sellWord, pass, endRound, receipt, snapshot,
+    patentLetter, patentCandidate,
   };
 }
